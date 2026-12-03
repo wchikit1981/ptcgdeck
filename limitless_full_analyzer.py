@@ -216,7 +216,7 @@ def render_deck_grid(
         "C:/Windows/Fonts/segoeuib.ttf",
     ]:
         try:
-            badge_font = ImageFont.truetype(path, 34)
+            badge_font = ImageFont.truetype(path, 64)
             break
         except Exception:
             continue
