@@ -1,2 +1,8 @@
+Plaintext
 streamlit
+pandas
 plotly
+requests
+beautifulsoup4
+Pillow
+openpyxl
