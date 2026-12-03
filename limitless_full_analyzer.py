@@ -68,12 +68,22 @@ def fetch_html(url: str) -> tuple[str | None, str | None]:
 def fetch_card_image(image_url: str) -> Image.Image | None:
     if not image_url:
         return None
-    try:
-        resp = requests.get(image_url, headers=HEADERS, timeout=12)
-        resp.raise_for_status()
-        return Image.open(io.BytesIO(resp.content)).convert("RGBA")
-    except Exception:
-        return None
+    candidates = [image_url]
+    # 若是 MD 失敗，自動退回 XS / 原圖
+    if "_MD." in image_url:
+        candidates.append(image_url.replace("_MD.", "_XS."))
+        candidates.append(re.sub(r"_MD\.(png|jpg|webp)$", r".\1", image_url, flags=re.I))
+    elif "_XS." in image_url:
+        candidates.append(image_url.replace("_XS.", "_MD."))
+    for url in candidates:
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=12)
+            if resp.status_code != 200:
+                continue
+            return Image.open(io.BytesIO(resp.content)).convert("RGBA")
+        except Exception:
+            continue
+    return None
 
 
 def build_placeholder_card(card_name: str, width: int = 240, height: int = 335) -> Image.Image:
@@ -709,38 +719,60 @@ def aggregate_city_meta(ids: list[str], max_workers: int = 7) -> tuple[pd.DataFr
 
 
 def parse_main_site_decklist(html: str) -> tuple[str, pd.DataFrame, str]:
-    """解析 limitlesstcg.com/decks/list/jp/... 主站卡表（City League 用）。"""
+    """解析 limitlesstcg.com/decks/list/jp/... 主站卡表（City League 用）。
+
+    主站在 div.decklist-card 上提供 data-name / data-image / data-set / data-number。
+    真正卡圖在 data-image，不是 series 縮寫圖（.set img）。
+    """
     soup = BeautifulSoup(html, "html.parser")
     raw_title = soup.title.get_text(" ", strip=True) if soup.title else "City League Decklist"
     title = re.sub(r"\s+", " ", raw_title.split("–")[0]).strip()
 
     cards, seen = [], set()
-    for span in soup.select("span.card-count"):
-        qty_txt = span.get_text(strip=True)
+    for card_el in soup.select("div.decklist-card"):
+        count_el = card_el.select_one("span.card-count")
+        qty_txt = count_el.get_text(strip=True) if count_el else ""
         if not qty_txt.isdigit():
             continue
         qty = int(qty_txt)
         if not (1 <= qty <= 60):
             continue
-        link = span.find_parent(class_="card-link") or span.parent
-        if link is None:
-            continue
-        full_txt = re.sub(r"\s+", " ", link.get_text(" ", strip=True)).strip()
-        # 文字通常是 "4 N's Zoroark ex"
-        m = re.match(r"^\d+\s+(.+)$", full_txt)
-        card_name = m.group(1).strip() if m else full_txt
+
+        card_name = (card_el.get("data-name") or "").strip()
+        if not card_name:
+            name_el = card_el.select_one("span.card-name")
+            if name_el:
+                card_name = name_el.get_text(strip=True)
         if not card_name:
             continue
-        image_url = ""
-        img = link.find("img")
-        if img and (img.get("src") or img.get("data-src")):
-            image_url = urljoin(MAIN_BASE, img.get("src") or img.get("data-src"))
-        key = (card_name, qty)
+
+        # 真正卡圖：data-image（把 _XS 換成 _MD 提升拼圖清晰度）
+        image_url = (card_el.get("data-image") or "").strip()
+        if image_url:
+            image_url = re.sub(r"_XS\.(png|jpg|webp)$", r"_MD.\1", image_url, flags=re.I)
+
+        set_code = (card_el.get("data-set") or "").strip()
+        card_num = (card_el.get("data-number") or "").strip()
+        card_type = (card_el.get("data-type") or "").strip().lower()
+
+        key = (card_name, set_code, card_num, qty)
         if key in seen:
             continue
         seen.add(key)
-        section = "Energy" if "energy" in card_name.lower() else "Cards"
+
+        if card_type == "energy" or "energy" in card_name.lower():
+            section = "Energy"
+        elif card_type in {"trainer", "item", "supporter", "stadium", "tool"}:
+            section = "Trainer"
+        elif card_type == "pokemon":
+            section = "Pokémon"
+        else:
+            section = "Cards"
+
         raw_line = f"{qty} {card_name}"
+        if set_code and card_num:
+            raw_line += f" {set_code} {card_num}"
+
         cards.append(
             {
                 "section": section,
