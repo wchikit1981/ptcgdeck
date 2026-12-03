@@ -3,12 +3,15 @@
 # 使用方式：python -m streamlit run limitless_full_analyzer.py
 
 import io
+import json
 import math
+import os
 import random
 import re
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+from pathlib import Path
 from urllib.parse import quote_plus, urljoin
 
 import pandas as pd
@@ -30,6 +33,77 @@ HEADERS = {
     ),
     "Accept-Language": "en-US,en;q=0.9",
 }
+
+# 本機存檔目錄（與程式同層的 limitless_data/）
+DATA_DIR = Path(__file__).resolve().parent / "limitless_data"
+DATA_CITY = DATA_DIR / "city"
+DATA_LABS = DATA_DIR / "labs"
+DATA_DECKS = DATA_DIR / "decklists"
+
+
+def ensure_data_dirs() -> None:
+    for d in (DATA_DIR, DATA_CITY, DATA_LABS, DATA_DECKS):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def _ts() -> str:
+    return datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
+def save_dataframe(df: pd.DataFrame, folder: Path, prefix: str) -> Path | None:
+    """把 DataFrame 存成 CSV，回傳檔案路徑。"""
+    if df is None or df.empty:
+        return None
+    ensure_data_dirs()
+    path = folder / f"{prefix}_{_ts()}.csv"
+    df.to_csv(path, index=False, encoding="utf-8-sig")
+    # 同時寫一份 latest，方便下次一鍵載入
+    latest = folder / f"{prefix}_latest.csv"
+    df.to_csv(latest, index=False, encoding="utf-8-sig")
+    return path
+
+
+def load_dataframe(path: Path | str) -> pd.DataFrame:
+    path = Path(path)
+    if not path.exists():
+        return pd.DataFrame()
+    try:
+        return pd.read_csv(path, encoding="utf-8-sig")
+    except Exception:
+        try:
+            return pd.read_csv(path)
+        except Exception:
+            return pd.DataFrame()
+
+
+def list_saved_files(folder: Path, pattern: str = "*.csv") -> list[Path]:
+    ensure_data_dirs()
+    if not folder.exists():
+        return []
+    files = sorted(folder.glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
+    return files
+
+
+def save_decklist_snapshot(title: str, df_cards: pd.DataFrame, source: str, player: str = "") -> Path | None:
+    """把單份卡表存成 JSON + CSV，方便日後重開。"""
+    if df_cards is None or df_cards.empty:
+        return None
+    ensure_data_dirs()
+    safe = re.sub(r"[^\w\-]+", "_", f"{source}_{player}_{title}")[:60] or "deck"
+    stamp = _ts()
+    base = DATA_DECKS / f"{safe}_{stamp}"
+    df_cards.to_csv(f"{base}.csv", index=False, encoding="utf-8-sig")
+    meta = {
+        "title": title,
+        "player": player,
+        "source": source,
+        "saved_at": datetime.now().isoformat(timespec="seconds"),
+        "total_cards": int(df_cards["count"].sum()) if "count" in df_cards.columns else 0,
+    }
+    with open(f"{base}.json", "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=2)
+    return Path(f"{base}.csv")
+
 
 st.set_page_config(
     page_title="Limitless Full Analyzer",
@@ -961,7 +1035,55 @@ st.sidebar.subheader("🖼️ 拼圖設定")
 grid_cols = st.sidebar.slider("每列張數", 4, 10, 8)
 custom_img_tmpl = st.sidebar.text_input("自訂卡圖範本（選填）", "", placeholder="https://.../{card_name}.png")
 
-if st.sidebar.button("🔄 清除所有快取"):
+st.sidebar.divider()
+st.sidebar.subheader("💾 本機資料庫")
+ensure_data_dirs()
+st.sidebar.caption(f"存檔位置：`{DATA_DIR}`")
+auto_save = st.sidebar.checkbox("抓取後自動存檔", value=True)
+
+# 一鍵載入最新 City 彙整
+city_meta_latest = DATA_CITY / "city_meta_latest.csv"
+city_players_latest = DATA_CITY / "city_players_latest.csv"
+if city_meta_latest.exists() and city_players_latest.exists():
+    st.sidebar.success("有本機 City Meta 存檔")
+    if st.sidebar.button("📂 載入最新 City Meta"):
+        st.session_state["city_meta"] = load_dataframe(city_meta_latest)
+        st.session_state["city_all_players"] = load_dataframe(city_players_latest)
+        st.session_state["city_data_source"] = f"本機 {city_meta_latest.name}"
+        st.sidebar.info("已載入本機 City Meta")
+        st.rerun()
+else:
+    st.sidebar.caption("尚無 City Meta 本機檔（彙整後會自動產生）")
+
+# 列出可選的歷史存檔
+with st.sidebar.expander("📁 選擇歷史存檔"):
+    meta_files = [p for p in list_saved_files(DATA_CITY, "city_meta_*.csv") if "latest" not in p.name]
+    if meta_files:
+        labels = [f"{p.name} ({datetime.fromtimestamp(p.stat().st_mtime).strftime('%m-%d %H:%M')})" for p in meta_files[:20]]
+        pick = st.selectbox("City Meta 歷史", range(len(labels)), format_func=lambda i: labels[i], key="hist_meta")
+        if st.button("載入此歷史 Meta"):
+            mp = meta_files[pick]
+            # 對應 players 檔：用相同時間戳
+            stamp = mp.name.replace("city_meta_", "").replace(".csv", "")
+            pp = DATA_CITY / f"city_players_{stamp}.csv"
+            st.session_state["city_meta"] = load_dataframe(mp)
+            st.session_state["city_all_players"] = load_dataframe(pp) if pp.exists() else pd.DataFrame()
+            st.session_state["city_data_source"] = f"本機 {mp.name}"
+            st.rerun()
+    else:
+        st.caption("沒有歷史 Meta 檔")
+
+    deck_csvs = list_saved_files(DATA_DECKS, "*.csv")[:15]
+    if deck_csvs:
+        dlabels = [p.name for p in deck_csvs]
+        dpick = st.selectbox("已存卡表", range(len(dlabels)), format_func=lambda i: dlabels[i], key="hist_deck")
+        if st.button("載入此卡表到模擬器"):
+            st.session_state["loaded_deck_csv"] = str(deck_csvs[dpick])
+            st.info("已記錄卡表路徑，請切到「試 Deck 模擬器」使用")
+    else:
+        st.caption("尚未儲存任何卡表")
+
+if st.sidebar.button("🔄 清除記憶體快取（不動本機檔）"):
     st.cache_data.clear()
     for k in list(st.session_state.keys()):
         del st.session_state[k]
@@ -969,7 +1091,7 @@ if st.sidebar.button("🔄 清除所有快取"):
 
 # ========================= 主畫面 =========================
 st.title("🃏 Limitless Full Analyzer")
-st.caption("Labs 大型賽事 ｜ 日本 City League 彙整 ｜ 試 Deck 模擬器")
+st.caption("Labs 大型賽事 ｜ 日本 City League 彙整 ｜ 試 Deck 模擬器 ｜ 本機自動存檔")
 
 # ---------- 日本 City League ----------
 if mode.startswith("🇯🇵"):
@@ -989,7 +1111,21 @@ if mode.startswith("🇯🇵"):
     with tab_meta:
         st.subheader(f"彙整最近最多 {max_events} 場 City League Meta")
         st.info("會平行抓取多場 Top cut 牌組，第一次可能需要 20~50 秒。彙整後可到「選牌組看 Decklist」查看卡表。")
-        if st.button("🚀 開始彙整 Meta", type="primary"):
+        col_btn1, col_btn2 = st.columns([1, 1])
+        with col_btn1:
+            do_agg = st.button("🚀 開始彙整 Meta（並可自動存檔）", type="primary")
+        with col_btn2:
+            if st.button("📂 載入本機最新 Meta"):
+                if city_meta_latest.exists():
+                    st.session_state["city_meta"] = load_dataframe(city_meta_latest)
+                    st.session_state["city_all_players"] = load_dataframe(city_players_latest)
+                    st.session_state["city_data_source"] = "本機 latest"
+                    st.success("已從本機載入最新 City Meta")
+                    st.rerun()
+                else:
+                    st.warning("尚無本機檔，請先彙整一次")
+
+        if do_agg:
             with st.spinner("平行抓取中，請稍候..."):
                 meta, all_players = aggregate_city_meta(selected_ids)
             if meta.empty:
@@ -997,12 +1133,22 @@ if mode.startswith("🇯🇵"):
             else:
                 st.session_state["city_meta"] = meta
                 st.session_state["city_all_players"] = all_players
+                st.session_state["city_data_source"] = "線上抓取"
+                saved_msg = ""
+                if auto_save:
+                    p1 = save_dataframe(meta, DATA_CITY, "city_meta")
+                    p2 = save_dataframe(all_players, DATA_CITY, "city_players")
+                    save_dataframe(df_list, DATA_CITY, "city_list")
+                    saved_msg = f" ｜ 已存本機：`{p1.name if p1 else '-'}`"
                 st.success(
                     f"彙整完成！共統計到 {int(meta['top_count'].sum())} 個 Top 名次，"
-                    f"其中有 Decklist 的約 {int(meta['with_list'].sum())} 份"
+                    f"其中有 Decklist 的約 {int(meta['with_list'].sum())} 份{saved_msg}"
                 )
         if "city_meta" in st.session_state:
             meta = st.session_state["city_meta"]
+            src = st.session_state.get("city_data_source", "")
+            if src:
+                st.caption(f"目前資料來源：{src}")
             c1, c2 = st.columns([1.15, 1.25])
             with c1:
                 show_n = st.slider("顯示 Top N", 10, 50, 25)
@@ -1029,6 +1175,14 @@ if mode.startswith("🇯🇵"):
                     file_name=f"city_meta_{datetime.now().strftime('%Y%m%d')}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 )
+                if st.button("💾 手動再存一次到本機"):
+                    p1 = save_dataframe(meta, DATA_CITY, "city_meta")
+                    p2 = save_dataframe(
+                        st.session_state.get("city_all_players", pd.DataFrame()),
+                        DATA_CITY,
+                        "city_players",
+                    )
+                    st.success(f"已存：{p1}")
 
     with tab_deck:
         st.subheader("🔍 從 City League 挑選牌組 → 選手 → Decklist")
@@ -1111,6 +1265,12 @@ if mode.startswith("🇯🇵"):
                         if not df_cards.empty:
                             total_c = int(df_cards["count"].sum())
                             st.success(f"已載入：**{title}**（共 **{total_c}** 張）")
+                            if auto_save:
+                                saved = save_decklist_snapshot(
+                                    title, df_cards, "city", str(chosen_city_player["player"])
+                                )
+                                if saved:
+                                    st.caption(f"已自動存卡表：`{saved.name}`")
                             vl, vr = st.columns([1.45, 1])
                             with vl:
                                 with st.spinner("合成卡表拼圖中..."):
@@ -1137,6 +1297,11 @@ if mode.startswith("🇯🇵"):
                                     height=460,
                                 )
                                 st.text_area("可複製文字", value=raw_text, height=180)
+                                if st.button("💾 儲存此卡表到本機", key="save_city_dl"):
+                                    p = save_decklist_snapshot(
+                                        title, df_cards, "city", str(chosen_city_player["player"])
+                                    )
+                                    st.success(f"已存：{p}")
                         else:
                             st.info("無法自動拆出卡表，請直接點上方連結到 Limitless 查看。")
 
@@ -1221,11 +1386,23 @@ elif mode.startswith("🏆"):
         df_mg = parse_labs_decks(html_mg, event_code) if html_mg else pd.DataFrame()
     df_target = analyze_target(df_mg, target_keywords)
 
+    # Labs 資料自動存本機
+    if auto_save:
+        tag = f"{event_code}_{division}"
+        if not df_st.empty:
+            save_dataframe(df_st, DATA_LABS, f"standings_{tag}")
+        if not df_mg.empty:
+            save_dataframe(df_mg, DATA_LABS, f"metagame_{tag}")
+        if not df_pr.empty:
+            save_dataframe(df_pr, DATA_LABS, f"pairings_{tag}")
+
     k1, k2, k3, k4 = st.columns(4)
     k1.metric("Standings 人數", len(df_st))
     k2.metric("當輪 Pairings", len(df_pr))
     k3.metric("Metagame 牌組數", len(df_mg))
     k4.metric("目標關鍵字", len(target_keywords))
+    if auto_save and (not df_st.empty or not df_mg.empty):
+        st.caption(f"💾 已自動存 Labs 資料到 `{DATA_LABS}`（{event_code} {division}）")
 
     tabs = st.tabs(
         [
@@ -1561,6 +1738,33 @@ Energy: 9
 # ---------- 試 Deck 模擬器 ----------
 else:
     st.header("🧪 試 Deck 模擬器")
+
+    # 從本機已存卡表載入
+    saved_decks = list_saved_files(DATA_DECKS, "*.csv")[:30]
+    if saved_decks or st.session_state.get("loaded_deck_csv"):
+        with st.expander("📂 從本機已存卡表載入", expanded=bool(st.session_state.get("loaded_deck_csv"))):
+            default_idx = 0
+            paths = saved_decks
+            if st.session_state.get("loaded_deck_csv"):
+                p0 = Path(st.session_state["loaded_deck_csv"])
+                if p0.exists() and p0 not in paths:
+                    paths = [p0] + paths
+            if paths:
+                labels = [p.name for p in paths]
+                di = st.selectbox("選擇卡表 CSV", range(len(labels)), format_func=lambda i: labels[i], key="sim_load_deck")
+                if st.button("載入選中的本機卡表"):
+                    loaded = load_dataframe(paths[di])
+                    if not loaded.empty and "card_name" in loaded.columns and "count" in loaded.columns:
+                        st.session_state["sim_df_from_file"] = loaded
+                        # 轉成 PTCGL 文字方便編輯
+                        lines = []
+                        for _, r in loaded.iterrows():
+                            lines.append(f"{int(r['count'])} {r['card_name']}")
+                        st.session_state["sim_raw_from_file"] = "\n".join(lines)
+                        st.success(f"已載入 {paths[di].name}")
+                    else:
+                        st.warning("此檔格式不符合（需要 count / card_name 欄）")
+
     sample = """Pokémon: 19
 4 Dreepy TWM 128
 4 Drakloak TWM 129
@@ -1592,11 +1796,19 @@ Energy: 9
 4 Basic Psychic Energy
 3 Basic Darkness Energy
 2 Basic Fire Energy"""
-    raw = st.text_area("貼上 PTCGL 格式 Decklist", value=sample, height=260, key="sim_raw")
-    df_deck = parse_ptcgl(raw, custom_img_tmpl)
+    default_raw = st.session_state.pop("sim_raw_from_file", sample)
+    raw = st.text_area("貼上 PTCGL 格式 Decklist", value=default_raw, height=260, key="sim_raw")
+    if "sim_df_from_file" in st.session_state and not raw.strip():
+        df_deck = st.session_state["sim_df_from_file"]
+    else:
+        df_deck = parse_ptcgl(raw, custom_img_tmpl)
     if df_deck.empty:
         st.warning("請貼上有效的卡表")
         st.stop()
+
+    if auto_save and st.button("💾 儲存目前卡表到本機"):
+        p = save_decklist_snapshot("custom_sim", df_deck, "sim", "user")
+        st.success(f"已存：{p}")
 
     total = int(df_deck["count"].sum())
     m1, m2, m3 = st.columns(3)
