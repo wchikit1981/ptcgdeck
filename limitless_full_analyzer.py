@@ -674,7 +674,8 @@ def parse_city_tournament(html: str, tid: str = "") -> pd.DataFrame:
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def aggregate_city_meta(ids: list[str], max_workers: int = 7) -> pd.DataFrame:
+def aggregate_city_meta(ids: list[str], max_workers: int = 7) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """回傳 (meta 統計表, 全部選手明細 all_players)。"""
     results = []
 
     def job(tid: str):
@@ -690,17 +691,69 @@ def aggregate_city_meta(ids: list[str], max_workers: int = 7) -> pd.DataFrame:
             if df is not None and not df.empty:
                 results.append(df)
     if not results:
-        return pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame()
     all_df = pd.concat(results, ignore_index=True)
     meta = (
         all_df.groupby("deck")
-        .agg(top_count=("rank", "count"), tournaments=("tournament_id", "nunique"))
+        .agg(
+            top_count=("rank", "count"),
+            tournaments=("tournament_id", "nunique"),
+            with_list=("decklist_url", lambda s: int((s != "").sum())),
+        )
         .reset_index()
         .sort_values("top_count", ascending=False)
     )
     total = meta["top_count"].sum()
     meta["share_%"] = (meta["top_count"] / total * 100).round(2) if total else 0
-    return meta
+    return meta, all_df
+
+
+def parse_main_site_decklist(html: str) -> tuple[str, pd.DataFrame, str]:
+    """解析 limitlesstcg.com/decks/list/jp/... 主站卡表（City League 用）。"""
+    soup = BeautifulSoup(html, "html.parser")
+    raw_title = soup.title.get_text(" ", strip=True) if soup.title else "City League Decklist"
+    title = re.sub(r"\s+", " ", raw_title.split("–")[0]).strip()
+
+    cards, seen = [], set()
+    for span in soup.select("span.card-count"):
+        qty_txt = span.get_text(strip=True)
+        if not qty_txt.isdigit():
+            continue
+        qty = int(qty_txt)
+        if not (1 <= qty <= 60):
+            continue
+        link = span.find_parent(class_="card-link") or span.parent
+        if link is None:
+            continue
+        full_txt = re.sub(r"\s+", " ", link.get_text(" ", strip=True)).strip()
+        # 文字通常是 "4 N's Zoroark ex"
+        m = re.match(r"^\d+\s+(.+)$", full_txt)
+        card_name = m.group(1).strip() if m else full_txt
+        if not card_name:
+            continue
+        image_url = ""
+        img = link.find("img")
+        if img and (img.get("src") or img.get("data-src")):
+            image_url = urljoin(MAIN_BASE, img.get("src") or img.get("data-src"))
+        key = (card_name, qty)
+        if key in seen:
+            continue
+        seen.add(key)
+        section = "Energy" if "energy" in card_name.lower() else "Cards"
+        raw_line = f"{qty} {card_name}"
+        cards.append(
+            {
+                "section": section,
+                "count": qty,
+                "card_name": card_name,
+                "raw_line": raw_line,
+                "image_url": image_url,
+            }
+        )
+
+    df = pd.DataFrame(cards)
+    raw_text = "\n".join(df["raw_line"].tolist()) if not df.empty else ""
+    return title, df, raw_text
 
 
 # ========================= Deck 解析與模擬 =========================
@@ -897,19 +950,25 @@ if mode.startswith("🇯🇵"):
     st.success(f"已載入 {len(df_list)} 場近期賽事")
     selected_ids = df_list["id"].head(max_events).tolist()
 
-    tab_meta, tab_single, tab_list = st.tabs(["📊 彙整 Meta（最有用）", "🏟️ 單場賽事", "📋 賽事列表"])
+    tab_meta, tab_deck, tab_single, tab_list = st.tabs(
+        ["📊 彙整 Meta（最有用）", "📋 選牌組看 Decklist", "🏟️ 單場賽事", "📋 賽事列表"]
+    )
 
     with tab_meta:
         st.subheader(f"彙整最近最多 {max_events} 場 City League Meta")
-        st.info("會平行抓取多場 Top cut 牌組，第一次可能需要 20~50 秒")
+        st.info("會平行抓取多場 Top cut 牌組，第一次可能需要 20~50 秒。彙整後可到「選牌組看 Decklist」查看卡表。")
         if st.button("🚀 開始彙整 Meta", type="primary"):
             with st.spinner("平行抓取中，請稍候..."):
-                meta = aggregate_city_meta(selected_ids)
+                meta, all_players = aggregate_city_meta(selected_ids)
             if meta.empty:
                 st.warning("沒有成功解析到資料")
             else:
                 st.session_state["city_meta"] = meta
-                st.success(f"彙整完成！共統計到 {int(meta['top_count'].sum())} 個 Top 名次")
+                st.session_state["city_all_players"] = all_players
+                st.success(
+                    f"彙整完成！共統計到 {int(meta['top_count'].sum())} 個 Top 名次，"
+                    f"其中有 Decklist 的約 {int(meta['with_list'].sum())} 份"
+                )
         if "city_meta" in st.session_state:
             meta = st.session_state["city_meta"]
             c1, c2 = st.columns([1.15, 1.25])
@@ -929,15 +988,130 @@ if mode.startswith("🇯🇵"):
                 st.dataframe(meta, use_container_width=True, height=560)
                 st.download_button(
                     "📥 下載彙整 Meta Excel",
-                    data=to_excel_bytes({"City_Meta": meta}),
+                    data=to_excel_bytes(
+                        {
+                            "City_Meta": meta,
+                            "All_Players": st.session_state.get("city_all_players", pd.DataFrame()),
+                        }
+                    ),
                     file_name=f"city_meta_{datetime.now().strftime('%Y%m%d')}.xlsx",
                     mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 )
 
+    with tab_deck:
+        st.subheader("🔍 從 City League 挑選牌組 → 選手 → Decklist")
+        st.caption("需先在「彙整 Meta」分頁完成彙整，才會有可選的牌組與選手列表。")
+
+        if "city_all_players" not in st.session_state or st.session_state["city_all_players"].empty:
+            st.info("請先到「📊 彙整 Meta」點「開始彙整 Meta」。")
+        else:
+            all_p = st.session_state["city_all_players"]
+            meta = st.session_state.get("city_meta", pd.DataFrame())
+
+            # 只顯示有至少一份 decklist 的牌組，優先用 meta 排序
+            decks_with_list = (
+                all_p[all_p["decklist_url"] != ""]
+                .groupby("deck")
+                .size()
+                .reset_index(name="list_count")
+                .sort_values("list_count", ascending=False)
+            )
+            if decks_with_list.empty:
+                st.warning("彙整結果中目前沒有公開 Decklist 連結。")
+            else:
+                # 合併 meta 的 top_count 方便顯示
+                if not meta.empty:
+                    decks_with_list = decks_with_list.merge(
+                        meta[["deck", "top_count", "share_%"]], on="deck", how="left"
+                    )
+                else:
+                    decks_with_list["top_count"] = decks_with_list["list_count"]
+                    decks_with_list["share_%"] = None
+
+                c1, c2 = st.columns([1.1, 1.4])
+                with c1:
+                    deck_options = [
+                        f"{r['deck']}（Top {int(r.get('top_count') or 0)}｜公開卡表 {int(r['list_count'])}）"
+                        for _, r in decks_with_list.iterrows()
+                    ]
+                    d_idx = st.selectbox(
+                        "1️⃣ 選擇牌組（Archetype）",
+                        range(len(deck_options)),
+                        format_func=lambda i: deck_options[i],
+                        key="city_deck_pick",
+                    )
+                    chosen_deck_name = decks_with_list.iloc[d_idx]["deck"]
+
+                players_of_deck = all_p[
+                    (all_p["deck"] == chosen_deck_name) & (all_p["decklist_url"] != "")
+                ].reset_index(drop=True)
+
+                with c2:
+                    if players_of_deck.empty:
+                        st.info("此牌組沒有公開 Decklist")
+                        chosen_city_player = None
+                    else:
+                        p_opts = [
+                            f"#{r['rank']} | {r['player']} | 賽事 {r['tournament_id']}"
+                            for _, r in players_of_deck.iterrows()
+                        ]
+                        p_idx = st.selectbox(
+                            f"2️⃣ 選擇選手 Decklist（共 {len(players_of_deck)} 份公開卡表）",
+                            range(len(p_opts)),
+                            format_func=lambda i: p_opts[i],
+                            key="city_player_pick",
+                        )
+                        chosen_city_player = players_of_deck.iloc[p_idx]
+
+                if chosen_city_player is not None:
+                    dl_url = chosen_city_player["decklist_url"]
+                    st.markdown(
+                        f"**選手：** {chosen_city_player['player']} ｜ "
+                        f"**排名：** #{chosen_city_player['rank']} ｜ "
+                        f"**牌組：** {chosen_city_player['deck']} ｜ "
+                        f"[原始 Decklist]({dl_url})"
+                    )
+                    dl_html, dl_err = fetch_html(dl_url)
+                    if dl_err:
+                        st.error(dl_err)
+                    elif dl_html:
+                        title, df_cards, raw_text = parse_main_site_decklist(dl_html)
+                        if not df_cards.empty:
+                            total_c = int(df_cards["count"].sum())
+                            st.success(f"已載入：**{title}**（共 **{total_c}** 張）")
+                            vl, vr = st.columns([1.45, 1])
+                            with vl:
+                                with st.spinner("合成卡表拼圖中..."):
+                                    grid_img = render_deck_grid(df_cards, cols=grid_cols)
+                                st.image(
+                                    grid_img,
+                                    caption=f"{title}（每列 {grid_cols} 張）",
+                                    use_container_width=True,
+                                )
+                                buf = io.BytesIO()
+                                grid_img.save(buf, format="PNG")
+                                safe_name = re.sub(r"[^\w\-]+", "_", str(chosen_city_player["player"]))[:40]
+                                st.download_button(
+                                    "📥 下載拼圖 PNG",
+                                    data=buf.getvalue(),
+                                    file_name=f"city_decklist_{safe_name}.png",
+                                    mime="image/png",
+                                )
+                            with vr:
+                                st.markdown("**卡表明細**")
+                                st.dataframe(
+                                    df_cards[["count", "card_name"]],
+                                    use_container_width=True,
+                                    height=460,
+                                )
+                                st.text_area("可複製文字", value=raw_text, height=180)
+                        else:
+                            st.info("無法自動拆出卡表，請直接點上方連結到 Limitless 查看。")
+
     with tab_single:
         st.subheader("單場 City League")
         opts = [f"{r['id']} | {r['text'][:55]}" for _, r in df_list.head(80).iterrows()]
-        sel = st.selectbox("選擇賽事", range(len(opts)), format_func=lambda i: opts[i])
+        sel = st.selectbox("選擇賽事", range(len(opts)), format_func=lambda i: opts[i], key="city_single_sel")
         tid = df_list.iloc[sel]["id"]
         turl = df_list.iloc[sel]["url"]
         st.markdown(f"[原始頁面]({turl})")
@@ -962,10 +1136,31 @@ if mode.startswith("🇯🇵"):
                 )
                 with_list = df_t[df_t["decklist_url"] != ""].reset_index(drop=True)
                 if not with_list.empty:
-                    st.markdown("#### 有公開 Decklist 的選手")
+                    st.markdown("#### 有公開 Decklist 的選手（可直接看卡表拼圖）")
                     p_opts = [f"#{r['rank']} {r['player']} → {r['deck']}" for _, r in with_list.iterrows()]
-                    pidx = st.selectbox("選擇選手", range(len(p_opts)), format_func=lambda i: p_opts[i], key="city_p")
-                    st.markdown(f"[前往 Decklist]({with_list.iloc[pidx]['decklist_url']})")
+                    pidx = st.selectbox(
+                        "選擇選手", range(len(p_opts)), format_func=lambda i: p_opts[i], key="city_single_p"
+                    )
+                    chosen = with_list.iloc[pidx]
+                    st.markdown(f"[前往 Decklist]({chosen['decklist_url']})")
+                    if st.button("載入此選手卡表並產生拼圖", key="city_single_load"):
+                        dl_html, dl_err = fetch_html(chosen["decklist_url"])
+                        if dl_err:
+                            st.error(dl_err)
+                        elif dl_html:
+                            title, df_cards, raw_text = parse_main_site_decklist(dl_html)
+                            if not df_cards.empty:
+                                st.session_state["city_single_cards"] = (title, df_cards, raw_text, chosen["player"])
+                            else:
+                                st.info("無法解析卡表")
+                    if "city_single_cards" in st.session_state:
+                        title, df_cards, raw_text, pname = st.session_state["city_single_cards"]
+                        total_c = int(df_cards["count"].sum())
+                        st.success(f"**{title}**（{pname}，共 {total_c} 張）")
+                        grid_img = render_deck_grid(df_cards, cols=grid_cols)
+                        st.image(grid_img, use_container_width=True)
+                        st.dataframe(df_cards[["count", "card_name"]], use_container_width=True, height=300)
+                        st.text_area("可複製文字", value=raw_text, height=120, key="city_single_raw")
 
     with tab_list:
         st.dataframe(df_list[["id", "text", "url"]].head(120), use_container_width=True, height=520)
